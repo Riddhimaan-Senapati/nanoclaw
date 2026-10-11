@@ -51,6 +51,7 @@ const {
     agentGroups: [] as any[],
     sessions: [] as any[],
     roles: [] as any[],
+    containerConfigs: [] as any[],
   };
   const fakeDb = {
     reset(): void {
@@ -59,6 +60,7 @@ const {
       state.agentGroups = [];
       state.sessions = [];
       state.roles = [];
+      state.containerConfigs = [];
     },
     // messaging-groups
     createMessagingGroup(group: any): void {
@@ -128,6 +130,13 @@ const {
     },
     getOwners(): any[] {
       return state.roles.filter((r) => r.role === 'owner');
+    },
+    // container-configs
+    setAssistantName(agentGroupId: string, assistantName: string): void {
+      state.containerConfigs.push({ agent_group_id: agentGroupId, assistant_name: assistantName });
+    },
+    getContainerConfig(agentGroupId: string): any {
+      return state.containerConfigs.find((c) => c.agent_group_id === agentGroupId);
     },
   };
   /* eslint-enable @typescript-eslint/no-explicit-any */
@@ -199,6 +208,9 @@ vi.mock('../../db/sessions.js', () => ({
 vi.mock('../permissions/db/user-roles.js', () => ({
   grantRole: fakeDb.grantRole,
   getOwners: fakeDb.getOwners,
+}));
+vi.mock('../../db/container-configs.js', () => ({
+  getContainerConfig: fakeDb.getContainerConfig,
 }));
 
 import { createAgentGroup } from '../../db/agent-groups.js';
@@ -920,6 +932,118 @@ describe('slack channel-card interceptor — owner-presence rule (B2/D24)', () =
     );
     expect(mockDeclineAndNotify).toHaveBeenCalledWith(expect.objectContaining({ agentGroupId: null }));
     expect(mockRecordDropped).toHaveBeenCalledWith(expect.objectContaining({ agent_group_id: null }));
+  });
+
+  describe('a bot that serves channels only (no DM wiring on its instance)', () => {
+    async function seedChannelsOnlyBot(channelIds: string[]): Promise<void> {
+      await grantRole({
+        user_id: `slack:${OPERATOR}`,
+        role: 'owner',
+        agent_group_id: null,
+        granted_by: null,
+        granted_at: now(),
+      });
+      for (const id of channelIds) {
+        const room = await mg({ id: `mg-${id}`, platform_id: `slack:${id}` });
+        await wire(room.id, 'ag-pixel', { engage_mode: 'pattern', engage_pattern: '.' });
+      }
+    }
+
+    async function dmFrom(senderId: string): Promise<{ dm: MessagingGroup; event: InboundEvent }> {
+      const dm = await mg({
+        id: `mg-dm-${senderId}`,
+        platform_id: `slack:D${senderId}`,
+        is_group: 0,
+        unknown_sender_policy: 'request_approval',
+      });
+      return { dm, event: mentionEvent(dm.platform_id, { isGroup: false, senderId, senderName: 'Sam' }) };
+    }
+
+    it('points the sender to its channel as its assistant, sends no FYI, routes nothing', async () => {
+      await seedChannelsOnlyBot(['C0TEAM']);
+      fakeDb.setAssistantName('ag-pixel', 'Pixel Helper');
+      const { dm, event } = await dmFrom('U0STRANGER');
+
+      expect(await intercept(dm, event)).toBe('handled');
+
+      expect(mockDeclineAndNotify).toHaveBeenCalledTimes(1);
+      expect(mockDeclineAndNotify).toHaveBeenCalledWith({
+        messagingGroupId: dm.id,
+        agentGroupId: 'ag-pixel',
+        senderIdentity: 'slack:U0STRANGER',
+        senderName: 'Sam',
+        event,
+        declineText: "I'm Pixel Helper. I answer in <#C0TEAM>, ask me there.",
+        fyiText: null,
+      });
+      expect(mockRecordDropped).toHaveBeenCalledTimes(1);
+      expect(mockRouteInbound).not.toHaveBeenCalled();
+      expect(mockRequestChannelApproval).not.toHaveBeenCalled();
+      expect(await getMessagingGroupAgents(dm.id)).toHaveLength(0);
+      expect(await getMessagingGroup(dm.id)).toMatchObject({ unknown_sender_policy: 'decline_notify' });
+    });
+
+    it('names every channel it serves, and falls back to the agent name', async () => {
+      await seedChannelsOnlyBot(['C0A', 'C0B', 'C0C']);
+      const { dm, event } = await dmFrom('U0STRANGER');
+
+      await intercept(dm, event);
+
+      expect(mockDeclineAndNotify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          declineText: "I'm Pixel. I answer in <#C0A>, <#C0B> and <#C0C>, ask me there.",
+          fyiText: null,
+        }),
+      );
+    });
+
+    it('never names a channel it has left: moved from C0OLD to C0NEW, it points to C0NEW only', async () => {
+      await seedChannelsOnlyBot(['C0OLD', 'C0NEW']);
+      await handle(joinEvent({ channelId: 'C0OLD', left: true }));
+      const { dm, event } = await dmFrom('U0STRANGER');
+
+      await intercept(dm, event);
+
+      expect(mockDeclineAndNotify).toHaveBeenCalledWith(
+        expect.objectContaining({ declineText: "I'm Pixel. I answer in <#C0NEW>, ask me there.", fyiText: null }),
+      );
+    });
+
+    it('removed from its only channel: says so as itself, still with no FYI', async () => {
+      await seedChannelsOnlyBot(['C0OLD']);
+      await handle(joinEvent({ channelId: 'C0OLD', left: true }));
+      const { dm, event } = await dmFrom('U0STRANGER');
+
+      expect(await intercept(dm, event)).toBe('handled');
+
+      const input = mockDeclineAndNotify.mock.calls[0][0] as { declineText?: string; fyiText?: string | null };
+      expect(input).toMatchObject({ agentGroupId: 'ag-pixel', fyiText: null });
+      expect(input.declineText).toMatch(/only answer in channels, and I'm not in any right now\.$/);
+      expect(input.declineText).not.toContain('C0OLD');
+    });
+
+    it('answers its owner the same way', async () => {
+      await seedChannelsOnlyBot(['C0TEAM']);
+      const { dm, event } = await dmFrom(OPERATOR);
+
+      expect(await intercept(dm, event)).toBe('handled');
+      expect(mockDeclineAndNotify).toHaveBeenCalledWith(
+        expect.objectContaining({ senderIdentity: `slack:${OPERATOR}`, fyiText: null }),
+      );
+    });
+
+    it('a personal bot that is also in a channel still declines as a personal agent', async () => {
+      await seedOwnerAndInstanceDm();
+      const room = await mg({ id: 'mg-room', platform_id: 'slack:C0ROOM' });
+      await wire(room.id, 'ag-andy');
+      const { dm, event } = await dmFrom('U0STRANGER');
+
+      await intercept(dm, event);
+
+      const input = mockDeclineAndNotify.mock.calls[0][0] as { declineText?: string; fyiText?: string | null };
+      expect(input.declineText).toBeUndefined();
+      expect(input.fyiText).toContain('private to its paired user');
+    });
   });
 
   it('conversations.members failure: card fallback (never silent loss)', async () => {
